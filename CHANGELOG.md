@@ -3,6 +3,10 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog,
 and this project adheres to Semantic Versioning.
 
+[v1.4.16] 2026-12-14
+
+*bugfix* The "Join our Discord" button now points to the current invite (the old one had expired).
+
 [v1.4.15] 2026-08-25
 
 *bugfix* Restored updateLyricsPlayPauseButton (was refactored away but still called by two play/pause listeners, throwing a ReferenceError on every desktop play/pause).
