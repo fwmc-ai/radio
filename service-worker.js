@@ -27,11 +27,12 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  const retryURL = new URL(event.request.url);
-  const audioDir = new URL('./audio/', self.registration.scope);
-  if (event.request.method === 'GET' && retryURL.origin === audioDir.origin &&
-      retryURL.pathname.startsWith(audioDir.pathname) &&
-      retryURL.searchParams.has('__fwmc_retry')) {
+  const url = new URL(event.request.url);
+  const scope = new URL(self.registration.scope);
+  const audioDir = new URL('./audio/', scope);
+  if (event.request.method === 'GET' && url.origin === audioDir.origin &&
+      url.pathname.startsWith(audioDir.pathname) &&
+      url.searchParams.has('__fwmc_retry')) {
     // Media requests can be no-cors. Reapplying their headers in same-origin
     // mode preserves Range when overriding the HTTP cache policy.
     event.respondWith(fetch(event.request, {
@@ -42,20 +43,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Serve the refreshed app shell for just the two player navigation paths.
+  // Don't redirect: the document still owns its share or version query.
+  const index = new URL('./index.html', scope);
+  if (event.request.method === 'GET' && event.request.mode === 'navigate' &&
+      url.origin === scope.origin &&
+      (url.pathname === scope.pathname || url.pathname === index.pathname)) {
+    event.respondWith(
+      caches.match(index.href, {cacheName: CACHE_NAME})
+        .then(response => response || fetch(index.href, {cache: 'reload'}))
+    );
+    return;
+  }
+
   // Exclude DeviceID requests from caching
   if (event.request.url.includes('deviceId')) {
     return fetch(event.request);
-  }
-
-  // Handle shared song links
-  if (event.request.url.includes('?song=')) {
-    event.respondWith(
-      caches.match('./index.html', {cacheName: CACHE_NAME})
-        .then((response) => {
-          return response || fetch('./index.html');
-        })
-    );
-    return;
   }
 
   event.respondWith(

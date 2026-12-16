@@ -21,11 +21,13 @@ import websocket
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e6e38925641cb7799573f17b596f53bec3841169"
 BEFORE_UPGRADE_FIX = "aadb123a6a050d828bf0952b03da4e305db88753"
+BEFORE_VERSIONED_FIX = "ac08467242b8ae4a9d8d5288b20b40771689095b"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 FIREFOX = "/Applications/Firefox.app/Contents/MacOS/firefox"
 CUT = {"sickomode": 8_460_229, "euphoria": 8_046_217, "fwmctinydesk": 18_373_647}
 MUSIC = {name: (ROOT / "audio" / (name + ".mp3")).read_bytes() for name in (*CUT, "sad", "notlikeus")}
 PREFIX = "/radio/"
+VERSIONED = ("?v=1.4.16", "index.html?v=1.4.16")
 DEVICE = "device_fixture_radio"
 FIXTURE_PLAYLISTS = {
     name: {"name": name, "songs": [{"id": song, "title": title, "file": f"./audio/{song}.mp3"}]}
@@ -88,7 +90,8 @@ def wait_for(fn, seconds=12, what="condition"):
 
 
 def source(variant, path):
-    rev = {"old": BASE, "pre-upgrade-fix": BEFORE_UPGRADE_FIX}.get(variant)
+    rev = {"old": BASE, "pre-upgrade-fix": BEFORE_UPGRADE_FIX,
+           "pre-versioned-fix": BEFORE_VERSIONED_FIX}.get(variant)
     if rev:
         return subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=ROOT)
     return (ROOT / path).read_bytes()
@@ -159,8 +162,15 @@ class Fixture:
                     if rel == failed_asset:
                         self.send(503, b"fixture install fetch failure", extra=(("Cache-Control", "no-store"),))
                         return
+                    if rel == "other-fixture.html" and u.query in {"song=one", "song=two"}:
+                        title = b"Other page one" if u.query == "song=one" else b"Other page two"
+                        self.send(200, b"<!doctype html><title>" + title + b"</title>", "text/html", headers)
+                        return
                 if rel == "index.html":
-                    self.send(200, page, "text/html", headers)
+                    if fixture.warm and u.query == "fixture=fetch":
+                        self.send(200, u.path.encode(), "text/plain", headers)
+                    else:
+                        self.send(200, page, "text/html", headers)
                     return
                 if rel == "service-worker.js":
                     self.send(200, worker, "text/javascript", headers)
@@ -447,12 +457,12 @@ def warm_storage(b):
     assert persisted == WARM_KEYS, persisted
 
 
-def cached_shells(b):
+def cached_shells(b, entries=("", "index.html")):
     return json.loads(b.js(f"""(async () => {{
         const cache = await caches.open({json.dumps(CACHE_NAME)});
-        const states = await Promise.all(['/radio/', '/radio/index.html'].map(async path => {{
+        const states = await Promise.all({json.dumps([PREFIX + entry for entry in entries])}.map(async path => {{
             const response = await cache.match(path);
-            if (!response) throw Error('missing cached entry ' + path);
+            if (!response) return null;
             const dom = new DOMParser().parseFromString(await response.text(), 'text/html');
             return Boolean(dom.getElementById('retryStreamBtn'));
         }}));
@@ -520,6 +530,19 @@ def warm_recovery(b, f, name, position, minimum):
             "plays": advanced["counts"][f"playCounts/{name}"]}
 
 
+def query_boundaries(b, f):
+    for path in ("/radio/", "/radio/index.html"):
+        actual = b.js(f"fetch({json.dumps(path + '?fixture=fetch')}).then(r => r.text())")
+        assert actual == path, "non-navigation fetch was rewritten"
+    assert b.js("fetch('/radio/version.json?fixture=check').then(r => r.json()).then(v => v.version)") == "1.4.16"
+    for value in ("one", "two"):
+        target = f.url + f"/radio/other-fixture.html?song={value}"
+        b.navigate(target)
+        wait_for(lambda: b.js(f"""location.href === {json.dumps(target)} &&
+            document.title === {json.dumps('Other page ' + value)} &&
+            !document.getElementById('retryStreamBtn')"""), what="other navigation retains its path and query")
+
+
 def run_warm(engine, case):
     f = Fixture("old", "fwmctinydesk", warm=True)
     b = None
@@ -529,8 +552,11 @@ def run_warm(engine, case):
         # really contain old markup before touching the worker.
         b.open_player("index.html")
         b.open_player("?song=fwmctinydesk")
+        for suffix in VERSIONED:
+            b.open_player(suffix)
         warm_storage(b)
         assert cached_shells(b) == [False, False]
+        wait_for(lambda: cached_shells(b, VERSIONED) == [False, False], what="both stale query entries actually cached")
         assert {path for rev, path, ok in f.shell_requests if ok and rev == "old"} >= {
             "/radio/", "/radio/index.html", "/radio/service-worker.js"
         }
@@ -538,11 +564,13 @@ def run_warm(engine, case):
             cache.put('/unrelated-proof', new Response('leave this cache alone')).then(() => true))""")
         stale = case == "warm-stale"
         failed = case == "warm-failed"
-        revision = "pre-upgrade-fix" if stale else "new"
+        version_stale = case == "warm-versioned-stale"
+        revision = "pre-upgrade-fix" if stale else "pre-versioned-fix" if version_stale else "new"
         f.publish(revision, "stream-recovery.js" if failed else None)
         update_worker(b, "redundant" if failed else "activated")
         expected = not (stale or failed)
         assert cached_shells(b) == [expected, expected]
+        assert cached_shells(b, VERSIONED) == [False, False]  # no purge or alias rewrite
         shell_reads = [
             path for rev, path, ok in f.shell_requests
             if ok and rev == revision and path in {"/radio/", "/radio/index.html"}
@@ -554,24 +582,43 @@ def run_warm(engine, case):
         if failed:
             assert (revision, "/radio/stream-recovery.js", False) in f.shell_requests
         # Inspect the actual navigated DOM, not a string-search probe.
-        for suffix in ("", "?song=fwmctinydesk"):
+        versioned_ui = {}
+        for suffix in ("", "?song=fwmctinydesk", *VERSIONED):
             b.open_player(suffix)
-            assert b.js("""Boolean(document.getElementById('retryStreamBtn') &&
-                             typeof createStreamRecovery === 'function')""") == expected
+            present = json.loads(b.js("""JSON.stringify([Boolean(document.getElementById('retryStreamBtn')),
+                                                         typeof createStreamRecovery === 'function'])"""))
+            available = expected and not (version_stale and suffix in VERSIONED)
+            assert present == [available, available], (suffix, present)
+            if suffix in VERSIONED:
+                versioned_ui[PREFIX + suffix] = present
             warm_storage(b)
+        assert cached_shells(b, VERSIONED) == [False, False]
         unrelated = b.js(f"""caches.match('/unrelated-proof', {{cacheName:{json.dumps(CACHE_SENTINEL)}}})
             .then(r => r ? r.text() : null)""")
         if not stale:
             assert unrelated == "leave this cache alone"
         result = {"same_warm_profile": True, "controller": "old (install refused)" if failed else "new",
                   "new_html_network_paths": shell_reads, "recovery_on_both_entries": expected,
+                  "versioned_retry_button_and_helper": versioned_ui,
+                  "both_old_versioned_cache_entries_preserved": True,
                   "storage_exact": True, "unrelated_cache_preserved": bool(unrelated)}
         if failed:
             b.play("sad")
             wait_for(lambda: b.record()["t"] > 1, what="working old player survives failed install")
             result["old_player_advanced"] = b.record()["t"]
-        elif not stale:
+        elif case in {"warm-versioned-root", "warm-versioned-index"}:
+            # Each case repeats the warm upgrade in a fresh profile. Don't let
+            # a deliberately hanging media request leak into the other case.
+            suffix = VERSIONED[0] if case.endswith("-root") else VERSIONED[1]
+            b.open_player(suffix)
+            f.track = "sickomode"
+            f.mode = "stall"
+            result["versioned_playback"] = {PREFIX + suffix: warm_recovery(b, f, "sickomode", 203, 207)}
+            query_boundaries(b, f)
+            result["other_pages_non_navigation_and_version_json"] = "preserved"
+        elif case == "warm-upgrade":
             # Use the actual shared-song URL for the mid-song Tiny Desk playback.
+            b.open_player("?song=fwmctinydesk")
             f.mode = "stall"
             result["shared_entry_tiny_desk"] = warm_recovery(b, f, "fwmctinydesk", 315, 543)
             b.open_player()
@@ -746,7 +793,9 @@ if __name__ == "__main__":
     p.add_argument("--variant", default="new", choices=("old", "new"))
     p.add_argument("cases", nargs="+", choices=("210", "240", "brief", "healthy", "offline",
                                                "timeout", "skip", "pause", "seek", "cache",
-                                               "warm-stale", "warm-failed", "warm-upgrade"))
+                                               "warm-stale", "warm-failed", "warm-upgrade",
+                                               "warm-versioned-stale", "warm-versioned-root",
+                                               "warm-versioned-index"))
     args = p.parse_args()
     for case in args.cases:
         if case.startswith("warm-"):
