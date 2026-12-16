@@ -511,6 +511,21 @@ body::before {
         visibility: visible;
       }
 
+      .stream-recovery:not([hidden]) {
+        position: relative;
+        text-align: center;
+        margin: .4rem 0;
+        z-index: 1;
+      }
+
+      .stream-recovery button[hidden] {
+        display: none;
+      }
+
+      .stream-recovery button:not([hidden]) {
+        display: inline-flex;
+      }
+
       .toggle-player-btn {
         position: absolute;
         top: 0;
@@ -2236,6 +2251,10 @@ body::before {
           <span id="currentTime">0:00</span> /
           <span id="totalDuration">0:00</span>
         </div>
+        <div class="stream-recovery" data-stream-recovery hidden>
+          <span id="streamRecoveryStatus" role="status"></span>
+          <button id="retryStreamBtn" class="btn" type="button" hidden>Retry song</button>
+        </div>
         <div class="player-controls">
           <button
             id="skip10BackBtn"
@@ -2316,6 +2335,10 @@ body::before {
             <h2 id="lyricsSongTitle"></h2>
             <div id="lyricsContainer">
                 <pre id="lyricsContent"></pre>
+            </div>
+            <div class="stream-recovery" data-stream-recovery hidden>
+              <span role="status"></span>
+              <button class="btn" type="button" hidden>Retry song</button>
             </div>
             <div id="lyricsPlayerControls" class="player-controls">
                 <!-- Media player controls will be transferred here -->
@@ -2474,6 +2497,7 @@ body::before {
       </p>
     </noscript>
 
+    <script src="stream-recovery.js"></script>
     <script>
       const isDevelopment = false; // Set this to true for local testing
       console.log("Script is running");
@@ -3589,6 +3613,16 @@ body::before {
       audioPlayer.setAttribute("playsinline", "");
       audioPlayer.setAttribute("webkit-playsinline", "");
       audioPlayer.preload = "auto";
+      const recoveryPanels = document.querySelectorAll("[data-stream-recovery]");
+      const streamRecovery = createStreamRecovery(audioPlayer, (message, retryable) => {
+        recoveryPanels.forEach(panel => {
+          panel.hidden = !message;
+          panel.querySelector("[role=status]").textContent = message;
+          panel.querySelector("button").hidden = !retryable;
+        });
+        updatePlayPauseButton();
+      });
+      recoveryPanels.forEach(panel => panel.querySelector("button").addEventListener("click", streamRecovery.retry));
 
       let isFirstVisit =
         !sessionStorage.getItem("appOpened") &&
@@ -3986,8 +4020,8 @@ body::before {
               autoLoss: false,
               onAudioFocusChanged: (focusType) => {
                 if (focusType === "lost") {
-                  audioPlayer.pause();
-                } else if (focusType === "gained") {
+                  streamRecovery.pause();
+                } else if (focusType === "gained" && !streamRecovery.isRetrying() && !streamRecovery.canRetry()) {
                   audioPlayer
                     .play()
                     .catch((e) =>
@@ -4026,11 +4060,11 @@ body::before {
       function setupBackgroundPlayback() {
         if ("mediaSession" in navigator) {
           navigator.mediaSession.setActionHandler("play", () => {
-            audioPlayer.play();
+            if (!streamRecovery.retry() && !streamRecovery.isRetrying()) audioPlayer.play();
             userPaused = false;
           });
           navigator.mediaSession.setActionHandler("pause", () => {
-            audioPlayer.pause();
+            streamRecovery.pause();
             userPaused = true;
           });
           navigator.mediaSession.setActionHandler(
@@ -5792,19 +5826,21 @@ function updatePlayPauseButton() {
 
       // Toggle play/pause
       function togglePlayPause() {
-    if (audioPlayer.paused) {
-        audioPlayer.play()
+        if (streamRecovery.isRetrying() || !audioPlayer.paused) {
+          streamRecovery.pause();
+          forceUIUpdate();
+        } else if (!streamRecovery.retry()) {
+          const src = audioPlayer.src;
+          audioPlayer.play()
             .then(() => {
-                updatePlayPauseButton();
-                forceUIUpdate();
+              updatePlayPauseButton();
+              forceUIUpdate();
             })
-            .catch(handleAudioError);
-    } else {
-        audioPlayer.pause();
-        updatePlayPauseButton();
-        forceUIUpdate();
-    }
-}
+            .catch(error => {
+              if (audioPlayer.src === src) handleAudioError(error);
+            });
+        }
+      }
 
 function forceUIUpdate() {
     const lyricsPlayPauseBtn = document.getElementById('lyricsPlayPauseBtn');
@@ -5847,11 +5883,11 @@ function updatePlayPauseButton() {
             ],
           });
 
-          navigator.mediaSession.setActionHandler("play", () =>
-            audioPlayer.play()
-          );
+          navigator.mediaSession.setActionHandler("play", () => {
+            if (!streamRecovery.retry() && !streamRecovery.isRetrying()) audioPlayer.play();
+          });
           navigator.mediaSession.setActionHandler("pause", () =>
-            audioPlayer.pause()
+            streamRecovery.pause()
           );
           navigator.mediaSession.setActionHandler(
             "previoustrack",
@@ -5875,15 +5911,17 @@ function updatePlayPauseButton() {
 
       // Update progress bar and visualizer
       function updateProgressBar() {
-        const progress = (audioPlayer.currentTime / audioPlayer.duration) * 100;
+        const position = streamRecovery.position();
+        const duration = streamRecovery.duration();
+        const progress = duration > 0 ? (position / duration) * 100 : 0;
         progressBar.style.width = `${progress}%`;
 
         // Update time display
         document.getElementById("currentTime").textContent = formatTime(
-          audioPlayer.currentTime
+          position
         );
         document.getElementById("totalDuration").textContent = formatTime(
-          audioPlayer.duration
+          duration
         );
       }
 
@@ -6395,6 +6433,8 @@ function updatePlayPauseButton() {
       function setupEventListeners() {
         // Audio player event listeners
         audioPlayer.addEventListener("ended", () => {
+          if (!audioPlayer.ended) return;
+          streamRecovery.clear();
           if (isRepeatOn) {
             audioPlayer.currentTime = 0;
             audioPlayer.play();
@@ -6568,8 +6608,9 @@ function updatePlayPauseButton() {
       function setProgress(e) {
         const width = this.clientWidth;
         const clickX = e.offsetX;
-        const duration = audioPlayer.duration;
-        audioPlayer.currentTime = (clickX / width) * duration;
+        const duration = streamRecovery.duration();
+        streamRecovery.seek((clickX / width) * duration);
+        updateProgressBar();
       }
 
       function toggleModal(modalId, show) {
@@ -6857,8 +6898,8 @@ function updatePlayPauseButton() {
       function playPrevious() {
         const playlist = isShuffled ? shuffledPlaylist : currentPlaylist;
         if (playlist && playlist.length > 0) {
-          if (audioPlayer.currentTime > 3) {
-            audioPlayer.currentTime = 0;
+          if (streamRecovery.position() > 3) {
+            streamRecovery.seek(0);
           } else {
             currentSongIndex =
               (currentSongIndex - 1 + playlist.length) % playlist.length;
@@ -6961,6 +7002,7 @@ function updatePlayPauseButton() {
         }
 
         console.log(`Playing song: ${song.title}`);
+        streamRecovery.select(song.file);
         audioPlayer.src = song.file;
         audioPlayer.load();
         audioPlayer
@@ -7012,7 +7054,8 @@ function updatePlayPauseButton() {
       }
 
       function skipTime(seconds) {
-        audioPlayer.currentTime += seconds;
+        streamRecovery.seek(streamRecovery.position() + seconds);
+        updateProgressBar();
       }
 
       function toggleRepeat() {
@@ -7445,10 +7488,11 @@ function setupLyricsButtons() {
 function updatePlayPauseButton() {
   const mainPlayPauseBtn = document.getElementById('playPauseBtn');
   const lyricsPlayPauseBtn = document.getElementById('lyricsPlayPauseBtn');
-  const isPlaying = !audioPlayer.paused;
+  const isPlaying = streamRecovery.isRetrying() || !audioPlayer.paused;
 
   [mainPlayPauseBtn, lyricsPlayPauseBtn].forEach(btn => {
     if (btn) {
+      btn.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
       btn.innerHTML = isPlaying 
         ? '<svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>' // Pause icon
         : '<svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>'; // Play icon
