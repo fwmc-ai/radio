@@ -3,6 +3,7 @@ const urlsToCache = [
   './',
   './index.html',
   './manifest.json',
+  './stream-recovery.js',
   './icon-192x192.png',
   './icon-512x512.png',
   // Add other essential assets (CSS, JS files, etc.)
@@ -39,6 +40,21 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  const retryURL = new URL(event.request.url);
+  const audioDir = new URL('./audio/', self.registration.scope);
+  if (event.request.method === 'GET' && retryURL.origin === audioDir.origin &&
+      retryURL.pathname.startsWith(audioDir.pathname) &&
+      retryURL.searchParams.has('__fwmc_retry')) {
+    // Media requests can be no-cors. Reapplying their headers in same-origin
+    // mode preserves Range when overriding the HTTP cache policy.
+    event.respondWith(fetch(event.request, {
+      mode: 'same-origin',
+      headers: new Headers(event.request.headers),
+      cache: 'no-store',
+    }));
+    return;
+  }
+
   // Exclude DeviceID requests from caching
   if (event.request.url.includes('deviceId')) {
     return fetch(event.request);
