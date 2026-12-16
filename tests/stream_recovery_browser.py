@@ -20,25 +20,42 @@ import websocket
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "e6e38925641cb7799573f17b596f53bec3841169"
+BEFORE_UPGRADE_FIX = "aadb123a6a050d828bf0952b03da4e305db88753"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 FIREFOX = "/Applications/Firefox.app/Contents/MacOS/firefox"
-CUT = {"sickomode": 8_460_229, "euphoria": 8_046_217}
+CUT = {"sickomode": 8_460_229, "euphoria": 8_046_217, "fwmctinydesk": 18_373_647}
 MUSIC = {name: (ROOT / "audio" / (name + ".mp3")).read_bytes() for name in (*CUT, "sad", "notlikeus")}
 PREFIX = "/radio/"
+DEVICE = "device_fixture_radio"
+FIXTURE_PLAYLISTS = {
+    name: {"name": name, "songs": [{"id": song, "title": title, "file": f"./audio/{song}.mp3"}]}
+    for name, song, title in [
+        ("Desk favourites", "fwmctinydesk", "FWMC - Tiny Desk (Fixture)"),
+        ("Cover queue", "sickomode", "FWMC - SICKO MODE (Fixture)"),
+    ]
+}
+CACHE_NAME = "fwmc-ai-radio-cache-v1.4.16"
+CACHE_SENTINEL = "unrelated-origin-cache-fixture"
+WARM_KEYS = {
+    "deviceId": DEVICE,
+    "knownDeviceIds": json.dumps([DEVICE], separators=(",", ":")),
+    "userPlaylists": json.dumps(FIXTURE_PLAYLISTS, separators=(",", ":")),
+    "returning-profile-sentinel": "keep-me-bytes-exactly",
+    "appVersion": "1.4.16",
+}
 FIXTURE = """
 <script>
 sessionStorage.setItem("appOpened", "true");
-localStorage.setItem("appEverOpened", "true");
-localStorage.setItem("appVersion", "1.4.16");
 window.fixtureCounts = {};
 window.fixtureErrors = [];
+window.fixtureDocument = Math.random();
 window.addEventListener('error', e => fixtureErrors.push(e.message));
 window.addEventListener('unhandledrejection', e => fixtureErrors.push(String(e.reason)));
 const counts = window.fixtureCounts;
 const snapshot = value => ({val: () => value, exists: () => value != null, forEach: () => {}});
 const value = path => path === "playCounts"
   ? Object.fromEntries(Object.entries(counts).filter(([k]) => k.startsWith("playCounts/")))
-  : counts[path] ?? null;
+  : path === "playlists/device_fixture_radio" ? __FIXTURE_PLAYLISTS__ : counts[path] ?? null;
 const ref = path => ({
     once: () => Promise.resolve(snapshot(value(path))),
     get: () => Promise.resolve(snapshot(value(path))),
@@ -71,16 +88,18 @@ def wait_for(fn, seconds=12, what="condition"):
 
 
 def source(variant, path):
-    if variant == "old":
-        return subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT)
+    rev = {"old": BASE, "pre-upgrade-fix": BEFORE_UPGRADE_FIX}.get(variant)
+    if rev:
+        return subprocess.check_output(["git", "show", f"{rev}:{path}"], cwd=ROOT)
     return (ROOT / path).read_bytes()
 
 
 def fixture_html(variant):
     html = source(variant, "index.html").decode()
     html, sdk = re.subn(r'    <script src="https://www\.gstatic\.com/firebasejs/[^"]+"></script>\n', "", html)
+    fixture = FIXTURE.replace("__FIXTURE_PLAYLISTS__", json.dumps(FIXTURE_PLAYLISTS))
     html, secret = re.subn(r'    <script>\n      window\.obfuscatedFirebaseConfig = [^\n]+\n    </script>\n',
-                          lambda _: FIXTURE, html)
+                          lambda _: fixture, html)
     html, init = re.subn(r"(?s)\(function initializeFirebase\(\) \{.*?\n\}\)\(\);", "", html)
     assert (sdk, secret, init) == (2, 1, 1), "fixture sanitization drift"
     assert "decodeAppConfig(" not in html and "window.obfuscatedFirebaseConfig =" not in html
@@ -88,10 +107,11 @@ def fixture_html(variant):
 
 
 class Fixture:
-    def __init__(self, variant, track):
-        self.variant, self.track = variant, track
+    def __init__(self, variant, track, *, warm=False):
+        self.track, self.warm = track, warm
         self.mode, self.heal, self.gate = "plain", threading.Event(), threading.Event()
         self.requests, self.blocked, self.held = [], [], 0
+        self.shell_requests = []
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -130,11 +150,23 @@ class Fixture:
                     self.send(404, b"")
                     return
                 rel = u.path[len(PREFIX):] or "index.html"
+                revision, page, worker, recovery, failed_asset = fixture.shell
+                headers = (("Content-Security-Policy", POLICY),)
+                if fixture.warm:
+                    headers += (("Cache-Control", "public, max-age=600"),)
+                    if rel in {"index.html", "service-worker.js", "stream-recovery.js"}:
+                        fixture.shell_requests.append((revision, u.path, rel != failed_asset))
+                    if rel == failed_asset:
+                        self.send(503, b"fixture install fetch failure", extra=(("Cache-Control", "no-store"),))
+                        return
                 if rel == "index.html":
-                    self.send(200, fixture.html, "text/html", (("Content-Security-Policy", POLICY),))
+                    self.send(200, page, "text/html", headers)
                     return
                 if rel == "service-worker.js":
-                    self.send(200, fixture.worker, "text/javascript", (("Content-Security-Policy", POLICY),))
+                    self.send(200, worker, "text/javascript", headers)
+                    return
+                if rel == "stream-recovery.js" and recovery is not None:
+                    self.send(200, recovery, "text/javascript", headers)
                     return
                 audio = re.fullmatch(r"audio/([a-z]+)\.mp3", rel)
                 if audio and audio[1] in MUSIC:
@@ -144,7 +176,7 @@ class Fixture:
                 f = ROOT / rel
                 if (rel.startswith(("images/", "lyrics/")) or
                     rel in {"manifest.json", "icon-192x192.png", "icon-512x512.png", "utils.js",
-                            "version.json", "stream-recovery.js"}) and f.resolve().is_relative_to(ROOT) and f.is_file():
+                            "version.json"}) and f.resolve().is_relative_to(ROOT) and f.is_file():
                     kind = mimetypes.guess_type(rel)[0] or "application/octet-stream"
                     self.send(200, f.read_bytes(), kind)
                     return
@@ -189,13 +221,17 @@ class Fixture:
                     else:
                         self.close_connection = True
 
-        self.html, self.worker = fixture_html(variant), source(variant, "service-worker.js")
+        self.publish(variant)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.host = "127.0.0.1"
         self.port = self.server.server_port
         self.url = f"http://{self.host}:{self.port}"
+
+    def publish(self, variant, failed_asset=None):
+        recovery = None if variant == "old" else source(variant, "stream-recovery.js")
+        self.shell = (variant, fixture_html(variant), source(variant, "service-worker.js"), recovery, failed_asset)
 
     def close(self):
         self.heal.set()
@@ -265,6 +301,11 @@ class Browser:
                 self.context = self.rpc("browsingContext.getTree", {})["contexts"][0]["context"]
             self.ws.settimeout(10)
             self.navigate(fixture.url + "/bootstrap.html")
+            wait_for(lambda: self.js("location.pathname === '/bootstrap.html'"), what="bootstrap origin")
+            seed = {"appEverOpened": "true", "appVersion": "1.4.16"}
+            if fixture.warm:
+                seed.update(WARM_KEYS)
+            self.js(f"for (const [k,v] of Object.entries({json.dumps(seed)})) localStorage.setItem(k,v); void 0")
             self.js("""navigator.serviceWorker.register('/radio/service-worker.js').then(() => {
                 return new Promise((resolve, reject) => {
                     const stop = setTimeout(() => reject(Error('worker did not activate')), 8000);
@@ -276,16 +317,7 @@ class Browser:
                     check();
                 });
             })""")
-            self.navigate(fixture.url + "/radio/")
-            wait_for(lambda: self.js("""Boolean(navigator.serviceWorker.controller &&
-                navigator.serviceWorker.controller.scriptURL.endsWith('/radio/service-worker.js') &&
-                typeof audioPlayer !== 'undefined' && document.querySelector('.song'))"""), what="controlled V1")
-            self.js("""audioPlayer.muted = true; audioPlayer.volume = 0.37;
-                window.mediaWitness = [];
-                for (const type of ['durationchange','ended','error','waiting','stalled','seeked']) {
-                    audioPlayer.addEventListener(type, () => mediaWitness.push(
-                        [type, audioPlayer.currentTime, audioPlayer.duration, audioPlayer.playbackRate]));
-                } void 0""")
+            self.open_player()
         except BaseException:
             self.close()
             raise
@@ -306,6 +338,22 @@ class Browser:
             self.rpc("browsingContext.navigate", {"context": self.context, "url": url, "wait": "complete"})
         else:
             self.rpc("Page.navigate", {"url": url})
+
+    def open_player(self, suffix=""):
+        previous = self.js("window.fixtureDocument ?? null")
+        target = self.fixture.url + PREFIX + suffix
+        self.navigate(target)
+        wait_for(lambda: self.js(f"""Boolean(location.href === {json.dumps(target)} &&
+            window.fixtureDocument && window.fixtureDocument !== {json.dumps(previous)} &&
+            navigator.serviceWorker.controller?.scriptURL.endsWith('/radio/service-worker.js') &&
+            typeof audioPlayer !== 'undefined' && document.querySelector('.song'))"""),
+            what=f"controlled V1 on {suffix or '/radio/'}")
+        self.js("""audioPlayer.muted = true; audioPlayer.volume = 0.37;
+            window.mediaWitness = [];
+            for (const type of ['durationchange','ended','error','waiting','stalled','seeked']) {
+                audioPlayer.addEventListener(type, () => mediaWitness.push(
+                    [type, audioPlayer.currentTime, audioPlayer.duration, audioPlayer.playbackRate]));
+            } void 0""")
 
     def js(self, code):
         if self.engine == "firefox":
@@ -391,6 +439,159 @@ def observe_stall(b, minimum, timeout=78):
 def preserved(before, after):
     for key in ("track", "volume", "repeat", "shuffle", "index", "queue", "counts", "rate"):
         assert before[key] == after[key], (key, before[key], after[key])
+
+
+def warm_storage(b):
+    persisted = json.loads(b.js(f"""JSON.stringify(Object.fromEntries(
+        {json.dumps(list(WARM_KEYS))}.map(k => [k, localStorage.getItem(k)])))"""))
+    assert persisted == WARM_KEYS, persisted
+
+
+def cached_shells(b):
+    return json.loads(b.js(f"""(async () => {{
+        const cache = await caches.open({json.dumps(CACHE_NAME)});
+        const states = await Promise.all(['/radio/', '/radio/index.html'].map(async path => {{
+            const response = await cache.match(path);
+            if (!response) throw Error('missing cached entry ' + path);
+            const dom = new DOMParser().parseFromString(await response.text(), 'text/html');
+            return Boolean(dom.getElementById('retryStreamBtn'));
+        }}));
+        return JSON.stringify(states);
+    }})()"""))
+
+
+def update_worker(b, expected="activated"):
+    b.js("""(async () => {
+        const reg = await navigator.serviceWorker.getRegistration();
+        window.fixtureOldWorker = navigator.serviceWorker.controller;
+        reg.addEventListener('updatefound', () => {
+            window.fixtureUpdatingWorker = reg.installing;
+        }, {once: true});
+        reg.update().catch(e => window.fixtureUpdateError = String(e));
+        return true;
+    })()""")
+    wait_for(lambda: b.js(f"window.fixtureUpdatingWorker?.state === {json.dumps(expected)}"),
+             what=f"updated worker {expected}")
+    if expected == "activated":
+        wait_for(lambda: b.js("""navigator.serviceWorker.controller === window.fixtureUpdatingWorker &&
+                 navigator.serviceWorker.controller !== window.fixtureOldWorker"""),
+                 what="new worker actually controls current page")
+    else:
+        assert b.js("navigator.serviceWorker.controller === window.fixtureOldWorker")
+
+
+def warm_recovery(b, f, name, position, minimum):
+    held_before = f.held
+    b.play(name)
+    started = time.monotonic()
+    b.js(f"audioPlayer.currentTime = {position}; void 0")
+    final_seek = position
+    if name == "fwmctinydesk":
+        wait_for(lambda: position + 1 < b.record()["t"] < position + 12, what="real playback from 5:15")
+        # At normal speed in both engines, seek close to the injected cutoff
+        # after proving a mid-song start. Don't depend on 4x buffering.
+        final_seek = 543
+        b.js(f"audioPlayer.currentTime = {final_seek}; void 0")
+    stalled = observe_stall(b, minimum, timeout=30)
+    elapsed_to_stall = time.monotonic() - started
+    assert f.held > held_before and "stall" in b.record()["recovery"].lower()
+    saved = b.record()
+    retry_requests_before = len(f.retry_requests())
+    events_before = b.js("mediaWitness.length")
+    f.mode = "plain"  # existing partial responses remain held
+    b.click("#retryStreamBtn")
+    advanced = wait_for(lambda: (r if (r := b.record())["t"] > stalled + 1 and not r["recovery"] else None),
+                        seconds=17, what="same song recovers with the upgraded worker")
+    preserved(saved, advanced)
+    events = json.loads(b.js(f"JSON.stringify(mediaWitness.slice({events_before}))"))
+    restored = [event[1] for event in events if event[0] == "seeked"]
+    assert restored and abs(restored[-1] - stalled) < .35, (stalled, events)
+    assert advanced["t"] < stalled + 4, advanced["t"]
+    assert advanced["counts"] == {f"playCounts/{name}": 1}
+    retry_ranges = f.retry_requests()[retry_requests_before:]
+    assert any(row[0] == name and row[2] for row in retry_ranges), retry_ranges
+    if name == "fwmctinydesk":
+        wait_for(lambda: b.record()["t"] > 570, seconds=25, what="Tiny Desk passes 9:30")
+    warm_storage(b)
+    return {"start_track_seconds": position, "final_seek_seconds": final_seek,
+            "wall_seconds_at_stall_confirmation": round(elapsed_to_stall, 2),
+            "stalled_track_seconds": stalled, "restored_track_seconds": restored[-1],
+            "first_advance_track_seconds": advanced["t"], "continued_track_seconds": b.record()["t"],
+            "plays": advanced["counts"][f"playCounts/{name}"]}
+
+
+def run_warm(engine, case):
+    f = Fixture("old", "fwmctinydesk", warm=True)
+    b = None
+    try:
+        b = Browser(engine, f)
+        # Warm the HTTP entries under max-age=600, then prove both cache keys
+        # really contain old markup before touching the worker.
+        b.open_player("index.html")
+        b.open_player("?song=fwmctinydesk")
+        warm_storage(b)
+        assert cached_shells(b) == [False, False]
+        assert {path for rev, path, ok in f.shell_requests if ok and rev == "old"} >= {
+            "/radio/", "/radio/index.html", "/radio/service-worker.js"
+        }
+        b.js(f"""caches.open({json.dumps(CACHE_SENTINEL)}).then(cache =>
+            cache.put('/unrelated-proof', new Response('leave this cache alone')).then(() => true))""")
+        stale = case == "warm-stale"
+        failed = case == "warm-failed"
+        revision = "pre-upgrade-fix" if stale else "new"
+        f.publish(revision, "stream-recovery.js" if failed else None)
+        update_worker(b, "redundant" if failed else "activated")
+        expected = not (stale or failed)
+        assert cached_shells(b) == [expected, expected]
+        shell_reads = [
+            path for rev, path, ok in f.shell_requests
+            if ok and rev == revision and path in {"/radio/", "/radio/index.html"}
+        ]
+        if stale:
+            assert not shell_reads, shell_reads
+        else:
+            assert set(shell_reads) == {"/radio/", "/radio/index.html"}, shell_reads
+        if failed:
+            assert (revision, "/radio/stream-recovery.js", False) in f.shell_requests
+        # Inspect the actual navigated DOM, not a string-search probe.
+        for suffix in ("", "?song=fwmctinydesk"):
+            b.open_player(suffix)
+            assert b.js("""Boolean(document.getElementById('retryStreamBtn') &&
+                             typeof createStreamRecovery === 'function')""") == expected
+            warm_storage(b)
+        unrelated = b.js(f"""caches.match('/unrelated-proof', {{cacheName:{json.dumps(CACHE_SENTINEL)}}})
+            .then(r => r ? r.text() : null)""")
+        if not stale:
+            assert unrelated == "leave this cache alone"
+        result = {"same_warm_profile": True, "controller": "old (install refused)" if failed else "new",
+                  "new_html_network_paths": shell_reads, "recovery_on_both_entries": expected,
+                  "storage_exact": True, "unrelated_cache_preserved": bool(unrelated)}
+        if failed:
+            b.play("sad")
+            wait_for(lambda: b.record()["t"] > 1, what="working old player survives failed install")
+            result["old_player_advanced"] = b.record()["t"]
+        elif not stale:
+            # Use the actual shared-song URL for the mid-song Tiny Desk playback.
+            f.mode = "stall"
+            result["shared_entry_tiny_desk"] = warm_recovery(b, f, "fwmctinydesk", 315, 543)
+            b.open_player()
+            f.track, f.mode = "sickomode", "stall"
+            result["ordinary_entry_sicko_mode"] = warm_recovery(b, f, "sickomode", 203, 207)
+        return result
+    except Exception:
+        debug = {"engine": engine, "case": case, "shell_requests": f.shell_requests}
+        if b:
+            with suppress(Exception):
+                debug["last"] = b.record()
+                debug["last"].pop("queue")
+                debug["events"] = json.loads(b.js("JSON.stringify(mediaWitness.slice(-12))"))
+                debug["requests"] = f.requests
+        print(json.dumps(debug), flush=True)
+        raise
+    finally:
+        if b:
+            b.close()
+        f.close()
 
 
 def run(engine, variant, case):
@@ -544,8 +745,12 @@ if __name__ == "__main__":
     p.add_argument("--engine", required=True, choices=("chrome", "firefox"))
     p.add_argument("--variant", default="new", choices=("old", "new"))
     p.add_argument("cases", nargs="+", choices=("210", "240", "brief", "healthy", "offline",
-                                               "timeout", "skip", "pause", "seek", "cache"))
+                                               "timeout", "skip", "pause", "seek", "cache",
+                                               "warm-stale", "warm-failed", "warm-upgrade"))
     args = p.parse_args()
     for case in args.cases:
+        if case.startswith("warm-"):
+            print(json.dumps(dict(engine=args.engine, case=case, result=run_warm(args.engine, case))), flush=True)
+            continue
         print(json.dumps(dict(engine=args.engine, variant=args.variant, case=case,
                               result=run(args.engine, args.variant, case))), flush=True)

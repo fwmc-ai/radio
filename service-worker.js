@@ -10,33 +10,20 @@ const urlsToCache = [
 ];
 
 self.addEventListener('install', (event) => {
+  // CacheStorage must not pick up an older HTML response from the HTTP cache.
+  // addAll replaces this set as one batch; a failed fetch leaves the old shell.
+  const requests = urlsToCache.map(path =>
+    new Request(new URL(path, self.registration.scope), {cache: 'reload'})
+  );
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => {
-        console.log('Opened cache');
-        return cache.addAll(urlsToCache);
-      })
+      .then(cache => cache.addAll(requests))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  console.log('Service Worker activated');
-
-  event.waitUntil(
-    caches.keys().then(cacheNames => {
-      return Promise.all(
-        cacheNames.map(cacheName => {
-          if (cacheName !== CACHE_NAME) {
-            console.log('Deleting outdated cache:', cacheName);
-            return caches.delete(cacheName);
-          }
-        })
-      );
-    })
-  );
-
-  clients.claim();
+  event.waitUntil(self.clients.claim());
 });
 
 self.addEventListener('fetch', (event) => {
@@ -63,7 +50,7 @@ self.addEventListener('fetch', (event) => {
   // Handle shared song links
   if (event.request.url.includes('?song=')) {
     event.respondWith(
-      caches.match('./index.html')
+      caches.match('./index.html', {cacheName: CACHE_NAME})
         .then((response) => {
           return response || fetch('./index.html');
         })
@@ -72,7 +59,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(
-    caches.match(event.request)
+    caches.match(event.request, {cacheName: CACHE_NAME})
       .then((response) => {
         if (response) {
           return response; // Cache hit - return from cache
