@@ -46,9 +46,15 @@ jobs:
       
       - name: Inject obfuscated Firebase config into HTML
         run: |
-          sed -i '/<script src="utils.js"><\/script>/i <script>'"$(<obfuscated-config.js)"'</script>' index.html
+          # The radio moved to fwmc.ai: the page left here loads no utils.js and needs no Firebase settings.
+          # A page with the utils.js line (the radio itself, after a revert) gets them exactly as before.
+          if grep -q '<script src="utils.js"></script>' index.html; then
+            sed -i '/<script src="utils.js"><\/script>/i <script>'"$(<obfuscated-config.js)"'</script>' index.html
+            grep -q "window.obfuscatedFirebaseConfig" index.html || (echo "Obfuscated config not injected properly" && exit 1)
+          else
+            echo "index.html loads no utils.js: published as it is"
+          fi
           rm obfuscated-config.js
-          grep -q "window.obfuscatedFirebaseConfig" index.html || (echo "Obfuscated config not injected properly" && exit 1)
 
       - name: Deploy to GitHub Pages
         uses: JamesIves/github-pages-deploy-action@4.1.5
